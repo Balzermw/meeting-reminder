@@ -1,0 +1,12 @@
+# Build output
+.build/
+build/
+
+# macOS
+.DS_Store
+
+# Xcode / SPM user data
+*.xcuserstate
+xcuserdata/
+.swiftpm/
+Package.resolved
