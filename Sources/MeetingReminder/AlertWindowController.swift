@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 
 /// A borderless, *non-activating* panel: it floats on top without activating the
 /// app or stealing keyboard/mouse focus from whatever you're doing (important for
@@ -26,41 +27,51 @@ final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// Owns the alert panel(s) for a single meeting — either one floating panel or,
-/// in takeover mode, a full-screen dimmer on every display.
+/// Owns the alert panel(s) — either one floating panel or, in takeover mode, a
+/// full-screen dimmer on every display. One window shows every meeting that is
+/// currently alerting (`group`); meetings can be added to / removed from it while
+/// it is on screen.
 final class AlertWindowController {
-    let meeting: Meeting
+    let group: AlertGroup
     private var panels: [AlertPanel] = []
+    private let presentation = AlertPresentation()
+    private let floating: Bool
+    private var groupObserver: AnyCancellable?
+
+    private var closing = false
+    /// The window is animating out (or gone); new meetings need a fresh window.
+    var isClosing: Bool { closing }
+
+    private static let enterDelay: TimeInterval = 0.05
+    private static let exitDuration: TimeInterval = 0.26
 
     // Just above the menu bar / Dock, but far below the screen-saver level, which
     // interferes with system input routing.
     private static let takeoverLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
 
-    init(meeting: Meeting,
+    init(items: [AlertGroup.Item],
          snoozeMinutes: Int,
-         prep: String?,
          fullScreen: Bool,
-         onJoin: @escaping () -> Void,
-         onSnooze: @escaping () -> Void,
-         onDismiss: @escaping () -> Void) {
-        self.meeting = meeting
+         onJoin: @escaping (Meeting) -> Void,
+         onSnooze: @escaping (Meeting) -> Void,
+         onDismiss: @escaping (Meeting) -> Void,
+         onDismissAll: @escaping () -> Void) {
+        self.group = AlertGroup(items)
+        self.floating = !fullScreen
 
         let card = AlertView(
-            meeting: meeting,
+            group: group,
             snoozeMinutes: snoozeMinutes,
-            prep: prep,
             onJoin: onJoin,
             onSnooze: onSnooze,
-            onDismiss: onDismiss)
-
-        // A prep rundown needs a taller card to hold the scrollable section.
-        let hasPrep = (prep?.isEmpty == false)
-        let size = hasPrep ? NSSize(width: 720, height: 620) : NSSize(width: 640, height: 380)
+            onDismiss: onDismiss,
+            onDismissAll: onDismissAll,
+            presentation: presentation)
 
         if fullScreen {
-            buildTakeover(card: card, size: size, onEscape: onDismiss)
+            buildTakeover(card: card, onEscape: onDismissAll)
         } else {
-            buildFloating(card: card, size: size, onEscape: onDismiss)
+            buildFloating(card: card, onEscape: onDismissAll)
         }
     }
 
@@ -81,30 +92,51 @@ final class AlertWindowController {
 
     // MARK: - Floating panel
 
-    private func buildFloating(card: AlertView, size: NSSize, onEscape: @escaping () -> Void) {
+    private func buildFloating(card: AlertView, onEscape: @escaping () -> Void) {
+        let size = AlertLayout.cardSize(for: group.items)
         var origin = NSPoint.zero
         if let f = (NSScreen.main ?? NSScreen.screens.first)?.frame {
             origin = NSPoint(x: f.midX - size.width / 2, y: f.midY - size.height / 2)
         }
         let panel = makePanel(frame: NSRect(origin: origin, size: size))
-        panel.contentView = NSHostingView(rootView: card)
+        panel.contentView = ClickThroughHostingView(rootView: card)
         panel.onEscape = onEscape
-        panel.hasShadow = true
+        // The window shadow is only recomputed on demand, so it's switched on once
+        // the enter animation settles and off as the exit begins (see show/close).
+        panel.hasShadow = false
         panel.level = .floating
         panel.isMovableByWindowBackground = true
         panels = [panel]
+
+        // The floating window is the card, so it grows/shrinks with the meeting list.
+        groupObserver = group.$items.dropFirst().sink { [weak self] items in
+            self?.resizeFloating(for: items)
+        }
+    }
+
+    private func resizeFloating(for items: [AlertGroup.Item]) {
+        guard let panel = panels.first, !closing else { return }
+        let size = AlertLayout.cardSize(for: items)
+        guard panel.frame.size != size else { return }
+        let f = panel.frame
+        panel.setFrame(NSRect(x: f.midX - size.width / 2, y: f.midY - size.height / 2,
+                              width: size.width, height: size.height),
+                       display: true)
+        if panel.hasShadow { panel.invalidateShadow() }
     }
 
     // MARK: - Full-screen takeover
 
-    private func buildTakeover(card: AlertView, size: NSSize, onEscape: @escaping () -> Void) {
+    private func buildTakeover(card: AlertView, onEscape: @escaping () -> Void) {
         let cardScreen = NSScreen.main ?? NSScreen.screens.first
         for screen in NSScreen.screens {
             let isCardScreen = (screen.frame == cardScreen?.frame)
             let panel = makePanel(frame: screen.frame)
             panel.setFrame(screen.frame, display: true)
-            panel.contentView = NSHostingView(
-                rootView: TakeoverContent(card: isCardScreen ? card : nil, cardSize: size))
+            panel.contentView = ClickThroughHostingView(
+                rootView: TakeoverContent(card: isCardScreen ? card : nil,
+                                          group: group,
+                                          presentation: presentation))
             panel.onEscape = onEscape
             panel.hasShadow = false
             panel.level = Self.takeoverLevel
@@ -122,10 +154,34 @@ final class AlertWindowController {
         if playSound {
             NSSound(named: NSSound.Name("Glass"))?.play()
         }
+        // Flip to "visible" a beat later so SwiftUI has rendered the hidden state
+        // first — otherwise the enter animation would be skipped.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.enterDelay) { [self] in
+            guard !closing else { return }
+            presentation.phase = .visible
+        }
+        if floating {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.enterDelay + 0.5) { [self] in
+                guard !closing else { return }
+                for panel in panels {
+                    panel.hasShadow = true
+                    panel.invalidateShadow()
+                }
+            }
+        }
     }
 
-    func close() {
-        for panel in panels { panel.orderOut(nil) }
-        panels = []
+    /// Plays the exit animation, then removes the windows and calls `completion`.
+    func close(completion: (() -> Void)? = nil) {
+        guard !closing else { return }
+        closing = true
+        groupObserver = nil
+        for panel in panels { panel.hasShadow = false }
+        presentation.phase = .dismissing
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.exitDuration) { [self] in
+            for panel in panels { panel.orderOut(nil) }
+            panels = []
+            completion?()
+        }
     }
 }

@@ -25,11 +25,14 @@ struct Meeting: Identifiable {
     }
 
     init(event: EKEvent, joinURL: URL?) {
-        // Combine the (recurrence-stable) identifier with this occurrence's
-        // start time so each occurrence of a recurring meeting alerts once.
-        let base = event.eventIdentifier ?? UUID().uuidString
-        self.id = base + "@" + String(Int(event.startDate.timeIntervalSince1970))
-        self.title = event.title ?? "Untitled meeting"
+        let title = event.title ?? "Untitled meeting"
+        // Identify a meeting by *what it is* (title + start), not EventKit's
+        // eventIdentifier. Exchange can hand out a new identifier when an event is
+        // re-synced or updated, and the same invite can live in several calendars;
+        // either way it used to alert twice. Each occurrence of a recurring
+        // meeting still gets its own id because the start time differs.
+        self.id = Meeting.makeID(title: title, start: event.startDate)
+        self.title = title
         self.start = event.startDate
         self.end = event.endDate
         let loc = event.location?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -43,12 +46,20 @@ struct Meeting: Identifiable {
         }
     }
 
+    /// Stable identity: case/whitespace-insensitive title plus start time.
+    static func makeID(title: String, start: Date) -> String {
+        let normalized = title.lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        return normalized + "@" + String(Int(start.timeIntervalSince1970))
+    }
+
     /// A sample meeting for the "Test Alert" menu command.
-    static func sample() -> Meeting {
+    static func sample(_ title: String = "Weekly Team Sync") -> Meeting {
         let now = Date()
         return Meeting(
-            id: "sample-\(Int(now.timeIntervalSince1970))",
-            title: "Weekly Team Sync",
+            id: "sample-\(title)-\(Int(now.timeIntervalSince1970))",
+            title: title,
             start: now.addingTimeInterval(60),
             end: now.addingTimeInterval(60 * 30),
             location: "Video call",

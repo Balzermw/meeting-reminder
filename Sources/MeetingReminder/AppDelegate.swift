@@ -6,7 +6,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let calendar = CalendarManager()
     private var monitor: MeetingMonitor!
-    private var alertControllers: [String: AlertWindowController] = [:]
+    /// The one alert window on screen; it lists every meeting currently alerting.
+    private var activeAlert: AlertWindowController?
+    /// Meetings that fired while the previous window was still animating out.
+    private var pendingAlerts: [AlertGroup.Item] = []
+    private var expiryTimer: Timer?
+
+    /// How long an unattended alert stays up after the meeting starts.
+    private static let alertLifetime: TimeInterval = 10 * 60
     private var menuRefreshTimer: Timer?
 
     private let leadOptions = [0, 1, 2, 5, 10, 15]
@@ -39,6 +46,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--test-alert") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 self?.showAlert(for: .sample())
+            }
+        }
+        // Hidden flag for verifying the multi-meeting layout (three at once).
+        if CommandLine.arguments.contains("--test-group") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                for title in ["Veza Standup", "R&H A/V Huddle", "Veza Joiner Working Session"] {
+                    self?.showAlert(for: .sample(title))
+                }
             }
         }
     }
@@ -90,6 +105,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(toggleItem("Only Real Meetings (attendees/links)",
                                 #selector(toggleOnlyMeetings),
                                 on: AppSettings.shared.onlyWithAttendeesOrLinks))
+        menu.addItem(toggleItem("Only Accepted Meetings",
+                                #selector(toggleOnlyAccepted),
+                                on: AppSettings.shared.onlyAccepted))
         menu.addItem(toggleItem("Play Sound", #selector(togglePlaySound),
                                 on: AppSettings.shared.playSound))
         menu.addItem(toggleItem("Launch at Login", #selector(toggleLaunchAtLogin),
@@ -121,33 +139,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Alerts
 
+    /// Shows a meeting's alert. Everything that fires around the same time shares
+    /// ONE window: if an alert is already on screen the meeting is added to it as
+    /// another row, so simultaneous / back-to-back meetings are cleared in one
+    /// place instead of one full-screen card after another.
+    ///
+    /// Nothing lingers: each meeting auto-dismisses `alertLifetime` after it starts
+    /// (or after it fired, if that was later, e.g. a snooze), so coming back after
+    /// being away doesn't mean clicking through meetings that are already over.
     private func showAlert(for meeting: Meeting) {
-        guard alertControllers[meeting.id] == nil else { return }
-        let controller = AlertWindowController(
+        let item = AlertGroup.Item(
             meeting: meeting,
-            snoozeMinutes: AppSettings.shared.snoozeMinutes,
             prep: PrepStore.prep(for: meeting),
-            fullScreen: AppSettings.shared.fullScreenTakeover,
-            onJoin: { [weak self] in
-                if let url = meeting.joinURL { NSWorkspace.shared.open(url) }
-                self?.monitor.markDismissed(meeting.id)
-                self?.closeAlert(meeting.id)
-            },
-            onSnooze: { [weak self] in
-                self?.monitor.snooze(meeting.id, minutes: AppSettings.shared.snoozeMinutes)
-                self?.closeAlert(meeting.id)
-            },
-            onDismiss: { [weak self] in
-                self?.monitor.markDismissed(meeting.id)
-                self?.closeAlert(meeting.id)
-            })
-        alertControllers[meeting.id] = controller
-        controller.show(playSound: AppSettings.shared.playSound)
+            expiresAt: max(meeting.start, Date()).addingTimeInterval(Self.alertLifetime))
+
+        if activeAlert?.group.contains(meeting.id) == true { return }
+        if pendingAlerts.contains(where: { $0.id == meeting.id }) { return }
+
+        guard let alert = activeAlert else {
+            present([item])
+            return
+        }
+        if alert.isClosing {
+            pendingAlerts.append(item)      // window is animating out; open a fresh one after
+        } else {
+            alert.group.add(item)
+            scheduleExpiry()
+        }
     }
 
-    private func closeAlert(_ id: String) {
-        alertControllers[id]?.close()
-        alertControllers[id] = nil
+    private func present(_ items: [AlertGroup.Item]) {
+        // Anything that went stale while waiting is skipped. (It's already recorded
+        // as alerted, so it won't come back.)
+        let live = items.filter { $0.expiresAt > Date() }
+        guard !live.isEmpty else { return }
+
+        let controller = AlertWindowController(
+            items: live,
+            snoozeMinutes: AppSettings.shared.snoozeMinutes,
+            fullScreen: AppSettings.shared.fullScreenTakeover,
+            onJoin: { [weak self] meeting in
+                guard self?.take(meeting.id) == true else { return }
+                if let url = meeting.joinURL { NSWorkspace.shared.open(url) }
+                self?.monitor.markDismissed(meeting.id)
+            },
+            onSnooze: { [weak self] meeting in
+                guard self?.take(meeting.id) == true else { return }
+                self?.monitor.snooze(meeting.id, minutes: AppSettings.shared.snoozeMinutes)
+            },
+            onDismiss: { [weak self] meeting in
+                guard self?.take(meeting.id) == true else { return }
+                self?.monitor.markDismissed(meeting.id)
+            },
+            onDismissAll: { [weak self] in
+                self?.dismissAll()
+            })
+        activeAlert = controller
+        controller.show(playSound: AppSettings.shared.playSound)
+        scheduleExpiry()
+    }
+
+    /// Claims one meeting's button press. Returns false when it was already handled
+    /// (a double-click) or the window is on its way out, so the caller does nothing.
+    /// Otherwise removes that meeting's row — or, if it was the last one, closes
+    /// the window (leaving the row in place so it doesn't flash empty while fading).
+    private func take(_ id: String) -> Bool {
+        guard let alert = activeAlert, !alert.isClosing, alert.group.contains(id) else { return false }
+        if alert.group.items.count > 1 {
+            alert.group.remove(id)
+            scheduleExpiry()
+        } else {
+            closeAlert()
+        }
+        return true
+    }
+
+    private func dismissAll() {
+        guard let alert = activeAlert, !alert.isClosing else { return }
+        for item in alert.group.items { monitor.markDismissed(item.id) }
+        closeAlert()
+    }
+
+    /// One timer, aimed at whichever meeting in the window expires first.
+    private func scheduleExpiry() {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        guard let alert = activeAlert, !alert.isClosing,
+              let next = alert.group.items.map(\.expiresAt).min() else { return }
+        expiryTimer = Timer.scheduledTimer(withTimeInterval: max(0, next.timeIntervalSinceNow),
+                                           repeats: false) { [weak self] _ in
+            self?.expireStale()
+        }
+    }
+
+    /// Auto-dismisses meetings nobody acted on. Same path as clicking Dismiss.
+    private func expireStale() {
+        guard let alert = activeAlert, !alert.isClosing else { return }
+        let now = Date()
+        let stale = alert.group.items.filter { $0.expiresAt <= now }
+        for item in stale { monitor.markDismissed(item.id) }
+        if stale.count == alert.group.items.count {
+            closeAlert()
+        } else {
+            for item in stale { alert.group.remove(item.id) }
+            scheduleExpiry()
+        }
+    }
+
+    /// Animates the window out, then opens a fresh one for any meetings that fired
+    /// in the meantime.
+    private func closeAlert() {
+        guard let controller = activeAlert else { return }
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+        controller.close { [weak self] in
+            guard let self else { return }
+            self.activeAlert = nil
+            let queued = self.pendingAlerts
+            self.pendingAlerts = []
+            self.present(queued)
+        }
     }
 
     // MARK: - Actions
@@ -189,6 +300,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             out += "  • \(f.string(from: m.start))  \(m.title)  [\(m.calendarTitle)]  join=\(m.joinURL != nil ? "yes" : "no")  \(attendees)\n"
         }
 
+        // Raw events (before any filtering) with *your* response, to debug why an
+        // invite did or didn't alert.
+        let names: [EKParticipantStatus: String] = [
+            .unknown: "unknown", .pending: "pending(no response)", .accepted: "accepted",
+            .declined: "declined", .tentative: "tentative", .delegated: "delegated",
+            .completed: "completed", .inProcess: "inProcess",
+        ]
+        let raw = calendar.store.events(matching: calendar.store.predicateForEvents(
+            withStart: now.addingTimeInterval(-36 * 3600),
+            end: now.addingTimeInterval(36 * 3600),
+            calendars: nil)).filter { !$0.isAllDay }.sorted { $0.startDate < $1.startDate }
+        out += "\nRAW EVENTS -36h…+36h (\(raw.count)):\n"
+        for e in raw {
+            let mine = calendar.myResponse(e).map { names[$0] ?? "?" } ?? "n/a (not an attendee)"
+            let org = e.organizer?.isCurrentUser == true ? " ORGANIZER" : ""
+            out += "  • \(f.string(from: e.startDate))  \(e.title ?? "?")  [\(e.calendar?.title ?? "")]  me=\(mine)\(org)  status=\(e.status.rawValue)  attendees=\(e.attendees?.count ?? 0)\n"
+        }
+
         let path = (NSHomeDirectory() as NSString).appendingPathComponent(".meetingreminder-dump.txt")
         try? out.write(toFile: path, atomically: true, encoding: .utf8)
         NSLog("MeetingReminder dump written to \(path)")
@@ -208,6 +337,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleOnlyMeetings() {
         AppSettings.shared.onlyWithAttendeesOrLinks.toggle()
+        refreshMenu()
+    }
+
+    @objc private func toggleOnlyAccepted() {
+        AppSettings.shared.onlyAccepted.toggle()
         refreshMenu()
     }
 

@@ -11,6 +11,7 @@ final class AppSettings {
             Keys.snoozeMinutes: 5,
             Keys.playSound: true,
             Keys.onlyWithAttendeesOrLinks: true,
+            Keys.onlyAccepted: true,
             Keys.fullScreenTakeover: true,
         ])
     }
@@ -20,6 +21,7 @@ final class AppSettings {
         static let snoozeMinutes = "snoozeMinutes"
         static let playSound = "playSound"
         static let onlyWithAttendeesOrLinks = "onlyWithAttendeesOrLinks"
+        static let onlyAccepted = "onlyAccepted"
         static let fullScreenTakeover = "fullScreenTakeover"
     }
 
@@ -46,6 +48,14 @@ final class AppSettings {
     var onlyWithAttendeesOrLinks: Bool {
         get { d.bool(forKey: Keys.onlyWithAttendeesOrLinks) }
         set { d.set(newValue, forKey: Keys.onlyWithAttendeesOrLinks) }
+    }
+
+    /// Only alert for invites you've accepted, meetings you organize, and personal
+    /// events. Skips tentative and unanswered invites and list/broadcast invites
+    /// you aren't personally on. Declined meetings never alert.
+    var onlyAccepted: Bool {
+        get { d.bool(forKey: Keys.onlyAccepted) }
+        set { d.set(newValue, forKey: Keys.onlyAccepted) }
     }
 
     /// When true, the alert dims every display and takes over the whole screen.
